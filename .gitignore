@@ -1,0 +1,52 @@
+# Rust 构建产物（前导斜杠严禁误伤 crates/ 内源码）
+/target/
+
+# 本地打包与临时构建目录（保留 project/build/.gdignore 占位防 Godot 扫描污染）
+/project/build/*
+!/project/build/.gdignore
+/build/ios/
+/artifacts/
+/reports/
+
+# Godot 编辑器本地导入缓存与原生编译二进制
+/project/.godot/
+/project/bin/*.dll
+/project/bin/*.pdb
+/project/bin/*.lib
+/project/bin/ios/
+
+# BYOA 外置资产与本地试玩存档（严禁提交任何原盘或离线媒体资产）
+/byoa_assets/
+/pc_saves/
+/games/
+/saves/
+/raw_games/
+/temp/
+/scratchpad/
+lcsebody1
+SoundPackSEVo
+
+# 二进制与大型媒体过滤
+*.dll
+*.a
+*.so
+*.dylib
+*.exe
+*.ipa
+*.pck
+*.lst
+*.ttf
+*.ogv
+*.mp4
+*.avi
+*.mpg
+*.ogg
+*.wav
+*.log
+*.zip
+
+# Python 与操作系统临时文件
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

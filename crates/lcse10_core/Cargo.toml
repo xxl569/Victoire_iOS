@@ -1,0 +1,12 @@
+[package]
+name = "lcse10_core"
+version.workspace = true
+edition.workspace = true
+description = "LC-ScriptEngine ver1.0 纯 Rust 确定性核心引擎（《機動娼艦ヴィクトワール》专用）"
+
+[dependencies]
+encoding_rs.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

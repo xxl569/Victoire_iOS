@@ -1,0 +1,149 @@
+name: Build Victoire iOS TrollStore IPA
+
+on:
+  push:
+    branches:
+      - victoire-ios
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.3-stable"
+  GODOT_TEMPLATES_DIR_NAME: "4.3.stable"
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+  APP_NAME: "Victoire_iOS"
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust & aarch64-apple-ios target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-ios-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ios-
+
+      - name: Build Rust iOS arm64 static library (liblcse10_godot.a)
+        run: |
+          set -euo pipefail
+          export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET}"
+          cargo rustc --lib --release --target aarch64-apple-ios -p lcse10_godot --crate-type staticlib
+          mkdir -p project/bin/ios
+          cp -f target/aarch64-apple-ios/release/liblcse10_godot.a project/bin/ios/liblcse10_godot.a
+          lipo -info project/bin/ios/liblcse10_godot.a
+          # 防坑 27：严禁在 pipefail 下裸用 | head，使用 grep -q 验证入口符号
+          (nm -gU project/bin/ios/liblcse10_godot.a 2>/dev/null || true) | grep -q "gdext_rust_init"
+          echo "[PASS] gdext_rust_init symbol verified in liblcse10_godot.a"
+
+      - name: Install ldid
+        run: |
+          set -euo pipefail
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
+          fi
+          command -v ldid
+
+      - name: Install Godot 4.3-stable & iOS Export Templates
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/godot"
+          GODOT_ZIP="${RUNNER_TEMP}/godot/Godot_v${GODOT_VERSION}_macos.universal.zip"
+          TEMPLATES_TPZ="${RUNNER_TEMP}/godot/Godot_v${GODOT_VERSION}_export_templates.tpz"
+
+          curl -fSL -o "${GODOT_ZIP}" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_macos.universal.zip"
+          unzip -q -o "${GODOT_ZIP}" -d "${RUNNER_TEMP}/godot"
+
+          GODOT_BIN="${RUNNER_TEMP}/godot/Godot.app/Contents/MacOS/Godot"
+          chmod +x "${GODOT_BIN}"
+          "${GODOT_BIN}" --version
+          echo "GODOT_BIN=${GODOT_BIN}" >> "${GITHUB_ENV}"
+
+          curl -fSL -o "${TEMPLATES_TPZ}" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          TEMPLATES_DEST="${HOME}/Library/Application Support/Godot/export_templates/${GODOT_TEMPLATES_DIR_NAME}"
+          mkdir -p "${TEMPLATES_DEST}"
+          unzip -q -o "${TEMPLATES_TPZ}" -d "${RUNNER_TEMP}/godot/templates_tmp"
+          cp -R "${RUNNER_TEMP}/godot/templates_tmp/templates/." "${TEMPLATES_DEST}/"
+          ls -la "${TEMPLATES_DEST}"
+
+      - name: Export Godot iOS Xcode Project & Pure PCK
+        run: |
+          set -euo pipefail
+          mkdir -p project/build/ios artifacts reports
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --import --quit || true
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-release "iOS" "build/ios/${APP_NAME}.xcodeproj"
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-pack "iOS" "${PWD}/artifacts/${APP_NAME}.pck"
+          ls -lh "artifacts/${APP_NAME}.pck"
+
+      - name: Build Unsigned arm64 .app via xcodebuild (-force_load)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "project/build/ios/${APP_NAME}.xcodeproj" \
+            -scheme "${APP_NAME}" \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "project/build/ios/derived" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET}" \
+            OTHER_LDFLAGS='$(inherited) -force_load $(PROJECT_DIR)/../../bin/ios/liblcse10_godot.a' \
+            build
+
+      - name: Sign with ldid, Package TrollStore IPA & Shell.zip, and Verify
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(project/build/ios/derived/Build/Products/Release-iphoneos/*.app)
+          if [ "${#apps[@]}" -eq 0 ]; then
+            echo "[FAIL] No .app bundle found under derived/Build/Products/Release-iphoneos/"
+            exit 1
+          fi
+          APP_PATH="${apps[0]}"
+          echo "[INFO] Built app bundle: ${APP_PATH}"
+
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${APP_PATH}/Info.plist")"
+          (nm -gU "${APP_PATH}/${EXEC_NAME}" 2>/dev/null || true) | grep -q "gdext_rust_init"
+          echo "[PASS] gdext_rust_init symbol verified in linked binary ${EXEC_NAME}"
+
+          ldid -Splatforms/ios/Entitlements_TrollStore.plist "${APP_PATH}/${EXEC_NAME}"
+
+          python3 tools/package_trollstore_ipa.py package \
+            --app-shell "${APP_PATH}" \
+            --pck "artifacts/${APP_NAME}.pck" \
+            --entitlements "platforms/ios/Entitlements_TrollStore.plist" \
+            --output "artifacts/${APP_NAME}_TrollStore.ipa" \
+            --shell-zip-out "artifacts/${APP_NAME}_Shell.zip"
+
+          python3 tools/package_trollstore_ipa.py verify-ipa \
+            --ipa "artifacts/${APP_NAME}_TrollStore.ipa" \
+            --report "reports/ipa_report.json"
+
+          cat reports/ipa_report.json
+
+      - name: Upload TrollStore iOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Victoire_iOS_Artifacts
+          path: |
+            artifacts/Victoire_iOS_TrollStore.ipa
+            artifacts/Victoire_iOS_Shell.zip
+            reports/ipa_report.json
+          retention-days: 30
