@@ -774,5 +774,34 @@ fn raw_game_return_to_title_from_rclick_and_backlog_autosave_regression() {
         "履历态 AutoSave 读档后必须恢复为底层 WaitMessage 而非 WaitBacklog！"
     );
 
+    // 6. 验证纯 CPU 缩略图编码 + 转场旧帧合成 + 旧版黑屏坏档自动自愈
+    let thumb_png = vm.render_stage_thumbnail_png(160, 120);
+    assert!(thumb_png.len() > 100 && &thumb_png[..8] == b"\x89PNG\r\n\x1a\n");
+
+    let mut broken_snap = vm.capture_snapshot();
+    broken_snap.stage.layers.truncate(2);
+    broken_snap.stage.layers[1].image_name = Some("bg_black".to_string());
+    broken_snap.stage.layers[1].x = 0;
+    broken_snap.stage.layers[1].y = 0;
+    broken_snap.stage.text_windows.clear();
+    broken_snap.stage.masks.truncate(1);
+    vm.restore_snapshot(broken_snap).unwrap();
+    assert_eq!(
+        vm.stage().layers[1]
+            .image_name
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase()),
+        Some("_mainmsg".to_string()),
+        "读入旧版黑屏坏档时必须自动自愈 layer 1 为 _MainMsg！"
+    );
+    assert!(
+        vm.stage()
+            .text_windows
+            .first()
+            .map(|tw| tw.visible)
+            .unwrap_or(false),
+        "读入旧版黑屏坏档时必须自动自愈 text_windows[0].visible = true！"
+    );
+
     let _ = fs::remove_dir_all(&save_dir);
 }

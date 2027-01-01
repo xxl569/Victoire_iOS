@@ -759,6 +759,53 @@ impl GdLcse10Engine {
         })
     }
 
+    /// 纯 CPU 合成当前纯净剧情主舞台的 160x120 PNG 缩略图（零 SubViewport / 零 GPU 回读）
+    #[func]
+    fn render_stage_thumbnail_png(&mut self) -> PackedByteArray {
+        match catch_unwind(AssertUnwindSafe(|| {
+            let Some(vm) = self.vm.as_mut() else {
+                return PackedByteArray::new();
+            };
+            let bytes = vm.render_stage_thumbnail_png(160, 120);
+            PackedByteArray::from(bytes.as_slice())
+        })) {
+            Ok(b) => b,
+            Err(_) => {
+                godot_error!("[lcse10_godot] render_stage_thumbnail_png panic caught");
+                PackedByteArray::new()
+            }
+        }
+    }
+
+    /// 纯 CPU 合成本轮转场前的旧帧 RGBA（供 Crossfade / 5 规则图 Shader 使用，彻底零 GPU 回读）
+    #[func]
+    fn render_transition_prev_rgba(&mut self, width: i32, height: i32) -> Dictionary {
+        match catch_unwind(AssertUnwindSafe(|| {
+            let mut dict = Dictionary::new();
+            let Some(vm) = self.vm.as_mut() else {
+                dict.set("ok", false);
+                return dict;
+            };
+            let w = width.clamp(64, 800) as u32;
+            let h = height.clamp(48, 600) as u32;
+            if let Some(img) = vm.render_transition_prev_rgba(w, h) {
+                dict.set("ok", true);
+                dict.set("width", img.width as i32);
+                dict.set("height", img.height as i32);
+                dict.set("data", PackedByteArray::from(img.pixels.as_slice()));
+            } else {
+                dict.set("ok", false);
+            }
+            dict
+        })) {
+            Ok(d) => d,
+            Err(_) => {
+                godot_error!("[lcse10_godot] render_transition_prev_rgba panic caught");
+                Dictionary::new()
+            }
+        }
+    }
+
     /// 提取指定图层经 Rust 内存预合成（RGB + 反相灰度 Mask 异尺安全合成）后的扁平 RGBA8 像素
     #[func]
     fn fetch_layer_rgba(&mut self, layer_idx: i32) -> Dictionary {

@@ -28,8 +28,8 @@ var assets_mounted: bool = false
 var asset_root_dir: String = ""
 var save_root_dir: String = ""
 
-# 舞台渲染节点（静态预建，运行时零动态增删槽位）
-var stage_viewport: SubViewport = null
+# 舞台渲染节点（静态预建直绘主视口，零 SubViewport / 零 GPU 回读，彻底杜绝 iOS FBO 黑屏）
+var stage_display: Control = null
 var stage_root: Control = null
 var layer_nodes: Array[TextureRect] = []
 var layer_textures: Array[Texture2D] = []
@@ -41,8 +41,7 @@ var transition_prev_tex: ImageTexture = null
 var cached_gameplay_thumb_png: PackedByteArray = PackedByteArray()
 var rule_mask_cache: Dictionary = {}
 
-# 主视口显示与侧栏
-var stage_display: TextureRect = null
+# 主视口侧栏
 var left_sidebar: PanelContainer = null
 var right_sidebar: PanelContainer = null
 var sidebar_toggle_btn: Button = null
@@ -216,19 +215,19 @@ func _init_audio_pool() -> void:
 
 
 func _build_stage_viewport() -> void:
-	stage_viewport = SubViewport.new()
-	stage_viewport.name = "StageSubViewport"
-	stage_viewport.size = Vector2i(int(STAGE_W), int(STAGE_H))
-	stage_viewport.transparent_bg = false
-	stage_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	add_child(stage_viewport)
+	# 主舞台直接渲染到主视口（彻底移除离屏 SubViewport 与 ViewportTexture，物理杜绝 iOS GLES3 FBO 黑屏！）
+	stage_display = Control.new()
+	stage_display.name = "StageDisplay"
+	stage_display.clip_contents = true
+	stage_display.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(stage_display)
 
 	stage_root = Control.new()
 	stage_root.name = "StageRoot800x600"
 	stage_root.size = Vector2(STAGE_W, STAGE_H)
 	stage_root.clip_contents = true
 	stage_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	stage_viewport.add_child(stage_root)
+	stage_display.add_child(stage_root)
 
 	var stage_bg := ColorRect.new()
 	stage_bg.color = Color.BLACK
@@ -287,15 +286,6 @@ func _build_stage_viewport() -> void:
 	transition_mat.set_shader_parameter(&"progress", 1.0)
 	transition_rect.material = transition_mat
 	stage_root.add_child(transition_rect)
-
-	# 主视口呈现节点
-	stage_display = TextureRect.new()
-	stage_display.name = "StageDisplay"
-	stage_display.texture = stage_viewport.get_texture()
-	stage_display.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	stage_display.stretch_mode = TextureRect.STRETCH_SCALE
-	stage_display.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(stage_display)
 
 
 func _build_sidebars() -> void:
@@ -1261,6 +1251,10 @@ func _layout_viewport() -> void:
 		stage_display.position = Vector2((vp.x - w) * 0.5, (vp.y - h) * 0.5)
 		stage_display.size = Vector2(w, h)
 
+	if stage_root != null:
+		stage_root.position = Vector2.ZERO
+		stage_root.scale = Vector2(stage_display.size.x / STAGE_W, stage_display.size.y / STAGE_H)
+
 	# 两侧半透明侧栏停靠在左右安全区边缘
 	var margin_x: float = 10.0
 	if left_sidebar != null:
@@ -1613,16 +1607,20 @@ func _sync_sidebar_visibility(snap: Dictionary) -> void:
 # ==================== 转场 Shader（Crossfade / 5 规则图） ====================
 
 func _capture_prev_frame_for_transition() -> void:
-	var tex := stage_viewport.get_texture()
-	if tex == null:
+	if engine == null:
 		return
-	var img := tex.get_image()
+	var d: Dictionary = engine.render_transition_prev_rgba(400, 300)
+	if not bool(d.get("ok", false)):
+		return
+	var w := int(d.get("width", 0))
+	var h := int(d.get("height", 0))
+	var data: PackedByteArray = d.get("data", PackedByteArray())
+	if w <= 0 or h <= 0 or data.size() != w * h * 4:
+		return
+	var img := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, data)
 	if img == null or img.is_empty():
 		return
-	if transition_prev_tex == null:
-		transition_prev_tex = ImageTexture.create_from_image(img)
-	else:
-		transition_prev_tex.update(img)
+	transition_prev_tex = ImageTexture.create_from_image(img)
 
 
 func _start_transition(ev: Dictionary) -> void:
@@ -2185,16 +2183,9 @@ func _show_toast(msg: String) -> void:
 
 
 func _capture_raw_viewport_thumb_png() -> PackedByteArray:
-	if stage_viewport == null:
+	if engine == null:
 		return PackedByteArray()
-	var tex := stage_viewport.get_texture()
-	if tex == null:
-		return PackedByteArray()
-	var img := tex.get_image()
-	if img == null or img.is_empty():
-		return PackedByteArray()
-	img.resize(160, 120, Image.INTERPOLATE_BILINEAR)
-	return img.save_png_to_buffer()
+	return engine.render_stage_thumbnail_png()
 
 
 func capture_stage_thumbnail_png() -> PackedByteArray:

@@ -371,6 +371,8 @@ pub struct Lcse10Vm {
     rclick_backup: Option<RClickBackup>,
     /// 履历模态独立恢复点，彻底与 `rclick_backup` 解耦，避免切后台 AutoSave 落盘 `WaitBacklog`
     backlog_return_suspend: Option<(VmSuspend, Option<VarRef>)>,
+    /// 本轮步进触发 Crossfade/RuleMask 转场前的主舞台元数据快照（供纯 CPU 合成旧帧，彻底零 GPU 回读）
+    transition_prev_stage: Option<StageState>,
     right_click_enabled: bool,
 
     // 音频、履历与阅读模式
@@ -434,6 +436,7 @@ impl Lcse10Vm {
             in_rclick: false,
             rclick_backup: None,
             backlog_return_suspend: None,
+            transition_prev_stage: None,
             right_click_enabled: false,
             audio_channels: Vec::new(),
             sound_packs: Vec::new(),
@@ -698,6 +701,127 @@ impl Lcse10Vm {
         Ok(Some(img))
     }
 
+    /// 纯 CPU 软件合成指定舞台的可见图层（13 最底 -> 0 最顶），彻底零 SubViewport / 零 GPU 回读
+    fn render_stage_rgba_from(
+        &mut self,
+        stage: &StageState,
+        out_w: u32,
+        out_h: u32,
+    ) -> RgbaImage {
+        let ow = out_w.max(1) as usize;
+        let oh = out_h.max(1) as usize;
+        let mut pixels = vec![0u8; ow * oh * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        let mut draw_list: Vec<(i32, i32, String, Option<String>)> = Vec::new();
+        for slot in stage.layers.iter().rev() {
+            if !slot.visible {
+                continue;
+            }
+            if slot.is_message_box_layer && stage.msgbox_hidden {
+                continue;
+            }
+            let Some(rgb_name) = &slot.image_name else {
+                continue;
+            };
+            if !self.vfs.has_image(rgb_name) {
+                continue;
+            }
+            let mask_name = slot
+                .mask_binding
+                .and_then(|m_idx| stage.masks.get(m_idx).cloned().flatten())
+                .filter(|m| self.vfs.has_image(m));
+            draw_list.push((slot.x, slot.y, rgb_name.clone(), mask_name));
+        }
+
+        let sx_scale = 800.0f32 / (ow as f32);
+        let sy_scale = 600.0f32 / (oh as f32);
+
+        for (lx, ly, rgb_name, mask_name) in draw_list {
+            let Ok(img) = self
+                .texture_cache
+                .get_or_load(&self.vfs, &rgb_name, mask_name.as_deref())
+            else {
+                continue;
+            };
+            let sw = img.width as i32;
+            let sh = img.height as i32;
+            if sw <= 0 || sh <= 0 {
+                continue;
+            }
+            let dx0 = (((lx as f32) / sx_scale).floor() as i32).clamp(0, ow as i32) as usize;
+            let dx1 = ((((lx + sw) as f32) / sx_scale).ceil() as i32).clamp(0, ow as i32) as usize;
+            let dy0 = (((ly as f32) / sy_scale).floor() as i32).clamp(0, oh as i32) as usize;
+            let dy1 = ((((ly + sh) as f32) / sy_scale).ceil() as i32).clamp(0, oh as i32) as usize;
+
+            for dy in dy0..dy1 {
+                let sy = (((dy as f32) + 0.5) * sy_scale - (ly as f32)).floor() as i32;
+                if sy < 0 || sy >= sh {
+                    continue;
+                }
+                let src_row = (sy as usize) * (sw as usize);
+                let dst_row = dy * ow;
+                for dx in dx0..dx1 {
+                    let sx = (((dx as f32) + 0.5) * sx_scale - (lx as f32)).floor() as i32;
+                    if sx < 0 || sx >= sw {
+                        continue;
+                    }
+                    let si = (src_row + (sx as usize)) * 4;
+                    let sa = img.pixels[si + 3] as u16;
+                    if sa == 0 {
+                        continue;
+                    }
+                    let di = (dst_row + dx) * 4;
+                    if sa == 255 {
+                        pixels[di] = img.pixels[si];
+                        pixels[di + 1] = img.pixels[si + 1];
+                        pixels[di + 2] = img.pixels[si + 2];
+                        pixels[di + 3] = 255;
+                    } else {
+                        let inv = 255 - sa;
+                        pixels[di] =
+                            ((img.pixels[si] as u16 * sa + pixels[di] as u16 * inv) / 255) as u8;
+                        pixels[di + 1] =
+                            ((img.pixels[si + 1] as u16 * sa + pixels[di + 1] as u16 * inv) / 255)
+                                as u8;
+                        pixels[di + 2] =
+                            ((img.pixels[si + 2] as u16 * sa + pixels[di + 2] as u16 * inv) / 255)
+                                as u8;
+                        pixels[di + 3] = 255;
+                    }
+                }
+            }
+        }
+
+        RgbaImage {
+            width: ow as u32,
+            height: oh as u32,
+            pixels,
+        }
+    }
+
+    /// 渲染当前纯净剧情主舞台（若处于 RCLICK 中自动读取被挂起的主舞台）为 PNG 字节流
+    pub fn render_stage_thumbnail_png(&mut self, out_w: u32, out_h: u32) -> Vec<u8> {
+        let target_stage = if self.in_rclick {
+            self.rclick_backup
+                .as_ref()
+                .map(|b| b.stage.clone())
+                .unwrap_or_else(|| self.stage.clone())
+        } else {
+            self.stage.clone()
+        };
+        let img = self.render_stage_rgba_from(&target_stage, out_w, out_h);
+        encode_rgba_png(&img)
+    }
+
+    /// 渲染本轮转场前的旧帧 RGBA（供 Crossfade / 5 规则图渐变 Shader 使用，零 GPU 回读）
+    pub fn render_transition_prev_rgba(&mut self, out_w: u32, out_h: u32) -> Option<RgbaImage> {
+        let prev = self.transition_prev_stage.clone()?;
+        Some(self.render_stage_rgba_from(&prev, out_w, out_h))
+    }
+
     /// 设置纹理 LRU 缓存字节上限（便于 iOS/PC 按目标内存红线精细调优）
     pub fn set_texture_cache_max_bytes(&mut self, max_bytes: usize) {
         self.texture_cache = TextureLruCache::new(max_bytes);
@@ -723,6 +847,8 @@ impl Lcse10Vm {
 
     /// 连续步进直到进入下一个确定性挂起点（或达到安全最大步数上限防死循环）
     pub fn step_until_suspend(&mut self, max_steps: usize) -> Result<&VmSuspend> {
+        let pre_stage = self.stage.clone();
+        let ev_start = self.events.len();
         let mut steps = 0usize;
         while self.suspend == VmSuspend::Running {
             if steps >= max_steps {
@@ -733,6 +859,17 @@ impl Lcse10Vm {
             }
             self.step_one()?;
             steps += 1;
+        }
+        let has_visual_trans = self.events[ev_start..].iter().any(|ev| {
+            matches!(
+                ev,
+                VmEvent::Transition(
+                    TransitionKind::Crossfade { .. } | TransitionKind::RuleMask { .. }
+                )
+            )
+        });
+        if has_visual_trans {
+            self.transition_prev_stage = Some(pre_stage);
         }
         Ok(&self.suspend)
     }
@@ -1294,6 +1431,7 @@ impl Lcse10Vm {
 
         self.in_rclick = false;
         self.backlog_return_suspend = None;
+        self.transition_prev_stage = None;
         self.skip_next_ocm_wait = false;
         self.set_auto_mode(false);
         self.set_skip_mode(false);
@@ -1407,6 +1545,7 @@ impl Lcse10Vm {
         self.in_rclick = false;
         self.rclick_backup = None;
         self.backlog_return_suspend = None;
+        self.transition_prev_stage = None;
         self.skip_next_ocm_wait = false;
         self.set_auto_mode(false);
         self.set_skip_mode(false);
@@ -1431,6 +1570,76 @@ impl Lcse10Vm {
             snap.suspend
         };
         self.pending_out_ref = snap.pending_out_ref;
+
+        // 旧版黑屏坏档自动自愈：若读入的旧存档存在 RCLICK 污染（layer 1 为 bg_black 或缺失 text_windows/masks），
+        // 自动用 INIT 主舞台模板修复基础设施，防止覆盖安装后读旧档复现纯黑屏！
+        let layer1_broken = self
+            .stage
+            .layers
+            .get(1)
+            .and_then(|l| l.image_name.as_deref())
+            .map(|n| n.eq_ignore_ascii_case("bg_black"))
+            .unwrap_or(true);
+        let text_win_broken =
+            self.stage.text_windows.is_empty() || !self.stage.text_windows[0].visible;
+        if let Some(tpl) = self.init_stage_template.clone() {
+            if self.stage.layers.len() < tpl.layers.len() || layer1_broken {
+                if self.stage.layers.len() < tpl.layers.len() {
+                    self.stage.layers.resize(tpl.layers.len(), LayerSlot::default());
+                }
+                for fixed_idx in [0usize, 1, 3] {
+                    if let Some(tpl_slot) = tpl.layers.get(fixed_idx) {
+                        let was_vis = self.stage.layers[fixed_idx].visible;
+                        self.stage.layers[fixed_idx] = tpl_slot.clone();
+                        self.stage.layers[fixed_idx].visible = if fixed_idx == 1 {
+                            was_vis || matches!(self.suspend, VmSuspend::WaitMessage { .. })
+                        } else {
+                            was_vis
+                        };
+                    }
+                }
+                for char_idx in 5..=11 {
+                    if self.stage.layers[char_idx].mask_binding.is_none() {
+                        self.stage.layers[char_idx].mask_binding =
+                            tpl.layers.get(char_idx).and_then(|s| s.mask_binding);
+                    }
+                }
+            }
+            if self.stage.masks.len() < tpl.masks.len() {
+                let old_masks = self.stage.masks.clone();
+                self.stage.masks = tpl.masks.clone();
+                for (i, m) in old_masks.into_iter().enumerate() {
+                    if m.is_some() && i < self.stage.masks.len() {
+                        self.stage.masks[i] = m;
+                    }
+                }
+            }
+            if text_win_broken && !tpl.text_windows.is_empty() {
+                let prev_text = self
+                    .stage
+                    .text_windows
+                    .first()
+                    .map(|tw| tw.current_text.clone())
+                    .unwrap_or_default();
+                self.stage.text_windows = tpl.text_windows.clone();
+                if let Some(tw0) = self.stage.text_windows.first_mut() {
+                    if !prev_text.is_empty() {
+                        tw0.current_text = prev_text;
+                    }
+                    tw0.visible = true;
+                    tw0.backlog_enabled = true;
+                }
+            }
+            if self.stage.sys_buttons.is_empty() && !tpl.sys_buttons.is_empty() {
+                self.stage.sys_buttons = tpl.sys_buttons.clone();
+                if matches!(self.suspend, VmSuspend::WaitMessage { .. }) {
+                    for btn in self.stage.sys_buttons.iter_mut().take(5) {
+                        btn.visible = true;
+                        btn.enabled = true;
+                    }
+                }
+            }
+        }
 
         // 恢复音频通道与 Pan，同时保持当前全局设置音量（不让旧存档过期音量覆盖最新设置）
         let mut restored_channels = snap.audio_channels;
@@ -1487,10 +1696,18 @@ impl Lcse10Vm {
             .save_manager
             .clone()
             .ok_or_else(|| LcseError::SaveError("未挂载存档目录".into()))?;
+        let thumb_bytes = match thumbnail_png_bytes {
+            Some(b) if !b.is_empty() => Some(b),
+            _ => {
+                let (tw, th) = self.thumbnail_size;
+                let png = self.render_stage_thumbnail_png(tw.max(160), th.max(120));
+                if png.is_empty() { None } else { Some(png) }
+            }
+        };
         let snap = self.capture_snapshot();
         let summary_text = self.current_summary_text(&snap);
         let script_name = snap.current_script.clone();
-        let summary = mgr.save_slot(kind, script_name, summary_text, thumbnail_png_bytes, snap)?;
+        let summary = mgr.save_slot(kind, script_name, summary_text, thumb_bytes, snap)?;
         mgr.save_global(&self.global)?;
         self.events.push(VmEvent::SaveSlotsChanged);
         Ok(summary)
@@ -2899,6 +3116,27 @@ impl Lcse10Vm {
             }
         }
     }
+}
+
+/// 将 RGBA8 图像在 CPU 内存中编码为轻量 PNG 字节流（零 GPU 回读）
+fn encode_rgba_png(img: &RgbaImage) -> Vec<u8> {
+    if img.width == 0 || img.height == 0 || img.pixels.len() != img.byte_len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, img.width, img.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let Ok(mut writer) = enc.write_header() else {
+            return Vec::new();
+        };
+        if writer.write_image_data(&img.pixels).is_err() {
+            return Vec::new();
+        }
+    }
+    out
 }
 
 #[cfg(test)]

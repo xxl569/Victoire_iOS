@@ -435,12 +435,16 @@ func _run_all() -> void:
 		return
 	if not _check(main.layer_nodes[1].visible and main.layer_nodes[1].texture != null, "返回标题再进游戏后 layer 1 (_MainMsg) 丢失"):
 		return
-	# 像素级校验舞台画面绝非全黑
-	var stage_img: Image = main.stage_viewport.get_texture().get_image()
+	# 像素级校验主视口中央舞台区域绝非全黑
+	var root_img: Image = get_viewport().get_texture().get_image()
 	var non_black_px := 0
-	for sy in range(0, 600, 12):
-		for sx in range(0, 800, 16):
-			var c: Color = stage_img.get_pixel(sx, sy)
+	var sx0 := int(main.stage_display.position.x)
+	var sy0 := int(main.stage_display.position.y)
+	var sw := int(main.stage_display.size.x)
+	var sh := int(main.stage_display.size.y)
+	for sy in range(sy0 + 10, mini(sy0 + sh - 10, root_img.get_height()), 12):
+		for sx in range(sx0 + 10, mini(sx0 + sw - 10, root_img.get_width()), 16):
+			var c: Color = root_img.get_pixel(sx, sy)
 			if c.r > 0.05 or c.g > 0.05 or c.b > 0.05:
 				non_black_px += 1
 	if not _check(non_black_px >= 100, "返回标题再进游戏舞台像素几乎全黑（non_black_px=%d），疑似 bg_black 覆盖残留！" % non_black_px):
