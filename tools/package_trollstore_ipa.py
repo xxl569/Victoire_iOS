@@ -338,6 +338,12 @@ def cmd_package(args: argparse.Namespace) -> int:
         work_dir = Path(tmp)
         app_dir = _extract_app_bundle(app_shell, work_dir)
         info = _read_info_plist(app_dir)
+        # 强制锁死传感器横屏（仅允许左右横屏翻转，彻底杜绝竖屏启动）
+        landscape_only = ["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]
+        info["UISupportedInterfaceOrientations"] = landscape_only
+        info["UISupportedInterfaceOrientations~ipad"] = landscape_only
+        with (app_dir / "Info.plist").open("wb") as pf:
+            plistlib.dump(info, pf, fmt=plistlib.FMT_XML)
         exec_name = str(info.get("CFBundleExecutable", "")).strip()
         if not exec_name:
             print(f"[FAIL] Info.plist 缺少 CFBundleExecutable: {app_dir / 'Info.plist'}")
@@ -437,6 +443,8 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
             min_os = str(plist_data.get("MinimumOSVersion", "")).strip()
             file_sharing = bool(plist_data.get("UIFileSharingEnabled", False))
             open_in_place = bool(plist_data.get("LSSupportsOpeningDocumentsInPlace", False))
+            orientations = list(plist_data.get("UISupportedInterfaceOrientations", []))
+            orientations_ipad = list(plist_data.get("UISupportedInterfaceOrientations~ipad", []))
 
             report["app_bundle"] = app_prefix
             report["display_name"] = display_name
@@ -445,6 +453,7 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
             report["min_ios_version"] = min_os
             report["ui_file_sharing_enabled"] = file_sharing
             report["ls_supports_opening_documents_in_place"] = open_in_place
+            report["supported_orientations"] = orientations
 
             if not exec_name:
                 errors.append("Info.plist 缺少 CFBundleExecutable")
@@ -453,6 +462,11 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
                     f"Info.plist 文件共享未全部开启: UIFileSharingEnabled={file_sharing}, "
                     f"LSSupportsOpeningDocumentsInPlace={open_in_place}"
                 )
+            allowed_orientations = {"UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"}
+            if not orientations or not set(orientations).issubset(allowed_orientations):
+                errors.append(f"Info.plist 屏幕方向必须仅限横屏，实际 UISupportedInterfaceOrientations={orientations}")
+            if orientations_ipad and not set(orientations_ipad).issubset(allowed_orientations):
+                errors.append(f"Info.plist iPad 屏幕方向必须仅限横屏，实际 UISupportedInterfaceOrientations~ipad={orientations_ipad}")
 
             # 2. 校验主可执行文件、0o755 权限位、Mach-O arm64、gdext_rust_init 与 Entitlements
             exec_entry = f"{app_prefix}/{exec_name}"

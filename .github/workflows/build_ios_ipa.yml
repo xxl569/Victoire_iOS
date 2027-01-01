@@ -3,6 +3,7 @@ name: Build Victoire iOS TrollStore IPA
 on:
   push:
     branches:
+      - main
       - victoire-ios
   workflow_dispatch:
 

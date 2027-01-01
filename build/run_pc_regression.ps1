@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 $ProjectRoot = "U:\anti\yz\projects\Victoire_iOS"
 $GodotConsole = "U:\anti\yz\tools\godot\Godot_v4.3-stable_win64_console.exe"
-$LogDir = "U:\anti\yz\scratchpad\261221"
+$LogDir = "U:\anti\yz\scratchpad\270101"
 $LogFile = Join-Path $LogDir "victoire_godot_regression.log"
 $ErrFile = Join-Path $LogDir "victoire_godot_regression.err.log"
 $TempSaveDir = Join-Path $env:TEMP ("victoire_autotest_save_" + [guid]::NewGuid().ToString("N"))

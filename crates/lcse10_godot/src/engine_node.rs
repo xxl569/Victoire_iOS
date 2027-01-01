@@ -87,6 +87,7 @@ enum EventDto {
         rule_mask_name: Option<String>,
     },
     LayerCleared { layer: usize },
+    StageReset,
     AudioPlay {
         channel: usize,
         name: String,
@@ -120,6 +121,8 @@ struct SnapshotDto {
     window_title: String,
     in_rclick: bool,
     in_gameplay: bool,
+    in_reading: bool,
+    is_pre_title: bool,
     is_fullscreen_ui: bool,
     screen_mode: i32,
     effects_enabled: bool,
@@ -168,6 +171,8 @@ impl SnapshotDto {
             window_title: String::new(),
             in_rclick: false,
             in_gameplay: false,
+            in_reading: false,
+            is_pre_title: false,
             is_fullscreen_ui: true,
             screen_mode: 0,
             effects_enabled: true,
@@ -479,10 +484,15 @@ impl GdLcse10Engine {
     #[func]
     fn close_backlog(&mut self) -> GString {
         guard_json(|| {
-            self.mutate_no_step(|vm| {
+            if let Some(vm) = self.vm.as_mut() {
                 vm.close_backlog();
-                Ok(())
-            })
+                if *vm.suspend_state() == VmSuspend::Running {
+                    if let Err(e) = vm.step_until_suspend(MAX_VM_STEPS) {
+                        return to_gstring_json(&SnapshotDto::err(format!("退出履历步进失败: {e}")));
+                    }
+                }
+            }
+            self.build_snapshot_json(false)
         })
     }
 
@@ -911,6 +921,7 @@ impl GdLcse10Engine {
 
         let raw_events = vm.drain_events();
         let mut cleared_layers = [false; FIXED_LAYER_COUNT];
+        let mut stage_reset = false;
         let mut events = Vec::with_capacity(raw_events.len());
         for ev in raw_events {
             match ev {
@@ -948,6 +959,11 @@ impl GdLcse10Engine {
                         self.last_layer_sigs[layer] = None;
                     }
                     events.push(EventDto::LayerCleared { layer });
+                }
+                VmEvent::StageReset => {
+                    stage_reset = true;
+                    self.last_layer_sigs.fill(None);
+                    events.push(EventDto::StageReset);
                 }
                 VmEvent::AudioPlay {
                     channel,
@@ -1006,8 +1022,8 @@ impl GdLcse10Engine {
                     .as_ref()
                     .map(|rgb| (rgb.to_ascii_lowercase(), mask_name));
                 let has_image = sig.is_some();
-                let changed = force_dirty || self.last_layer_sigs[idx] != sig;
-                let cleared = cleared_layers[idx] || (!has_image && self.last_layer_sigs[idx].is_some());
+                let changed = force_dirty || stage_reset || self.last_layer_sigs[idx] != sig;
+                let cleared = stage_reset || cleared_layers[idx] || (!has_image && self.last_layer_sigs[idx].is_some());
                 self.last_layer_sigs[idx] = sig;
 
                 layers.push(LayerDto {
@@ -1309,6 +1325,8 @@ impl GdLcse10Engine {
             window_title: vm.window_title().to_string(),
             in_rclick: vm.is_in_rclick(),
             in_gameplay: vm.is_in_gameplay(),
+            in_reading: vm.is_in_story_reading(),
+            is_pre_title: vm.is_pre_title(),
             is_fullscreen_ui: vm.is_fullscreen_ui_mode(),
             screen_mode: vm.common_int(0),
             effects_enabled: vm.common_int(1) != 0,

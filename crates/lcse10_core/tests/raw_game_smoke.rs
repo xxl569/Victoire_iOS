@@ -14,13 +14,16 @@ use lcse10_core::vfs::Vfs;
 use lcse10_core::vm::{Lcse10Vm, VmEvent, VmSuspend};
 
 const RAW_GAME_DIR: &str = r"U:\anti\yz\raw_games\機動娼艦ヴィクトワール";
+const FALLBACK_IOS_ASSETS_DIR: &str = r"U:\anti\yz\raw_games\1";
 
 fn open_raw_vfs() -> Option<Arc<Vfs>> {
-    let p = Path::new(RAW_GAME_DIR);
-    if !p.exists() {
-        return None;
+    for candidate in [RAW_GAME_DIR, FALLBACK_IOS_ASSETS_DIR] {
+        let p = Path::new(candidate);
+        if p.exists() {
+            return Some(Arc::new(Vfs::open(p).expect("挂载只读原盘 VFS 不应失败")));
+        }
     }
-    Some(Arc::new(Vfs::open(p).expect("挂载只读原盘 VFS 不应失败")))
+    None
 }
 
 fn temp_save_dir(tag: &str) -> PathBuf {
@@ -75,17 +78,20 @@ fn raw_game_vfs_dual_key_necemem_and_uif_exact_parity() {
     assert_eq!(necemem.n_common_int, 888);
     assert_eq!(necemem.n_common_bool, 30_598);
 
-    // 5. 与原盘 uif_config.json 1,023 对字符置换 100% 字节级一致验证
-    let uif_json_raw = fs::read_to_string(Path::new(RAW_GAME_DIR).join("uif_config.json")).unwrap();
-    let uif_json: serde_json::Value = serde_json::from_str(&uif_json_raw).unwrap();
-    let src = uif_json["character_substitution"]["source_characters"]
-        .as_str()
-        .unwrap();
-    let dst = uif_json["character_substitution"]["target_characters"]
-        .as_str()
-        .unwrap();
-    assert_eq!(UIF_SOURCE_CHARS, src);
-    assert_eq!(UIF_TARGET_CHARS, dst);
+    // 5. 若存在原盘 uif_config.json，核验 1,023 对字符置换 100% 字节级一致
+    let uif_path = Path::new(RAW_GAME_DIR).join("uif_config.json");
+    if uif_path.is_file() {
+        let uif_json_raw = fs::read_to_string(&uif_path).unwrap();
+        let uif_json: serde_json::Value = serde_json::from_str(&uif_json_raw).unwrap();
+        let src = uif_json["character_substitution"]["source_characters"]
+            .as_str()
+            .unwrap();
+        let dst = uif_json["character_substitution"]["target_characters"]
+            .as_str()
+            .unwrap();
+        assert_eq!(UIF_SOURCE_CHARS, src);
+        assert_eq!(UIF_TARGET_CHARS, dst);
+    }
 }
 
 #[test]
@@ -658,4 +664,115 @@ fn raw_game_parallel_all_png_and_ogg_magic_headers_zero_corrupt() {
         hs.into_iter().map(|h| h.join().unwrap()).sum()
     });
     assert_eq!(bad_ogg, 0, "全盘 8,874 条 SoundPackSEVo OGG 必须 0 损坏");
+}
+
+#[test]
+fn raw_game_return_to_title_from_rclick_and_backlog_autosave_regression() {
+    let Some(vfs) = open_raw_vfs() else {
+        return;
+    };
+    let save_dir = temp_save_dir("rclick_title_blackscreen_reg");
+    let mgr = SaveManager::new(&save_dir).unwrap();
+    let mut vm = Lcse10Vm::new(Arc::clone(&vfs), Some(mgr)).unwrap();
+
+    // 1. 抵达标题并首次进入新游戏，推进至序章首句对白
+    for _ in 0..10 {
+        vm.step_until_suspend(20_000).unwrap();
+        if vm.current_script().eq_ignore_ascii_case("_title")
+            && matches!(vm.suspend_state(), VmSuspend::WaitClickableMap { .. })
+        {
+            break;
+        }
+        vm.advance_click().unwrap();
+    }
+    assert_eq!(vm.current_script().to_ascii_lowercase(), "_title");
+    vm.click_map_item(0).unwrap(); // 开始新游戏
+    for _ in 0..30 {
+        let st = vm.step_until_suspend(20_000).unwrap().clone();
+        if matches!(st, VmSuspend::WaitMessage { .. }) {
+            break;
+        }
+        vm.advance_click().unwrap();
+    }
+    assert!(matches!(vm.suspend_state(), VmSuspend::WaitMessage { .. }));
+
+    // 2. 打开 RCLICK 设置页 -> 调低对话框透明档位 -> 切「全部快进」(热区70) -> 点「返回标题」(热区75) -> 确认返回！
+    assert!(vm.open_rclick_menu().unwrap());
+    vm.step_until_suspend(50_000).unwrap();
+    vm.click_map_item(60).unwrap(); // 调整透明遮罩 _MainMsgMask1
+    vm.step_until_suspend(20_000).unwrap();
+    vm.click_map_item(70).unwrap(); // 开启全部快进 COM[4] = 1
+    vm.step_until_suspend(20_000).unwrap();
+    assert_eq!(vm.common_int(4), 1);
+
+    vm.click_map_item(75).unwrap(); // 返回标题（触发 SC_77 确认框 -> SC_18(1, bg_black) -> SC_92）
+    let st = vm.step_until_suspend(50_000).unwrap().clone();
+    if matches!(st, VmSuspend::WaitConfirmDialog { .. }) {
+        vm.respond_confirm(true).unwrap();
+        vm.step_until_suspend(50_000).unwrap();
+    }
+    for _ in 0..8 {
+        if vm.current_script().eq_ignore_ascii_case("_title")
+            && matches!(vm.suspend_state(), VmSuspend::WaitClickableMap { .. })
+        {
+            break;
+        }
+        vm.advance_click().unwrap();
+        vm.step_until_suspend(50_000).unwrap();
+    }
+    assert_eq!(vm.current_script().to_ascii_lowercase(), "_title");
+
+    // 3. 第二次从标题点击「开始新游戏」进入序章 00.SNX：
+    // 严禁出现 layer 1 = bg_black 盖死全屏或 text_windows[0].visible == false 的黑屏无字缺陷！
+    vm.click_map_item(0).unwrap();
+    for _ in 0..30 {
+        let st = vm.step_until_suspend(50_000).unwrap().clone();
+        if matches!(st, VmSuspend::WaitMessage { .. }) {
+            break;
+        }
+        vm.advance_click().unwrap();
+    }
+    assert!(matches!(vm.suspend_state(), VmSuspend::WaitMessage { .. }));
+    let layer1 = &vm.stage().layers[1];
+    assert_eq!(
+        layer1.image_name.as_deref().map(|s| s.to_ascii_lowercase()),
+        Some("_mainmsg".to_string()),
+        "回标题再进新游戏后 layer 1 必须是 _MainMsg，绝不能残留 RCLICK 的 bg_black！"
+    );
+    assert!(layer1.visible, "layer 1 (_MainMsg) 必须可见");
+    assert_eq!(
+        vm.stage().masks.get(1).and_then(|m| m.as_deref()),
+        Some("_MainMsgMask1"),
+        "用户在设置页调过的对话框透明度遮罩必须保留"
+    );
+    assert!(
+        vm.stage().text_windows.first().map(|tw| tw.visible).unwrap_or(false),
+        "text_windows[0].visible 必须为 true，绝不能丢失文本窗导致黑屏无字！"
+    );
+    assert!(vm.is_in_story_reading());
+
+    // 4. 验证全部快进 (COM[4]==1) 可连续跳过未读句
+    vm.toggle_skip_mode();
+    assert!(vm.skip_mode());
+    let pc_before = vm.pc();
+    assert!(vm.advance_automated().unwrap());
+    vm.step_until_suspend(20_000).unwrap();
+    assert!(vm.skip_mode(), "开启全部快进后推进未读句不应自动熄灭 skip_mode");
+    assert_ne!(vm.pc(), pc_before);
+    vm.set_skip_mode(false);
+
+    // 5. 验证在履历模态打开期间触发 AutoSave，读档恢复后绝不落盘 WaitBacklog 导致卡死
+    vm.enter_backlog_modal();
+    assert_eq!(*vm.suspend_state(), VmSuspend::WaitBacklog);
+    assert!(vm.auto_save(None).unwrap().is_some());
+    vm.close_backlog();
+    assert!(matches!(vm.suspend_state(), VmSuspend::WaitMessage { .. }));
+
+    vm.load_from_slot(SaveSlotKind::Auto).unwrap();
+    assert!(
+        matches!(vm.suspend_state(), VmSuspend::WaitMessage { .. }),
+        "履历态 AutoSave 读档后必须恢复为底层 WaitMessage 而非 WaitBacklog！"
+    );
+
+    let _ = fs::remove_dir_all(&save_dir);
 }

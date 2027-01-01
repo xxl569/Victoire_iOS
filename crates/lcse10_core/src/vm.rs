@@ -270,6 +270,7 @@ pub enum VmEvent {
     WindowTitleChanged(String),
     Transition(TransitionKind),
     LayerCleared(usize),
+    StageReset,
     MessageUpdated {
         win_id: usize,
         text: String,
@@ -364,8 +365,12 @@ pub struct Lcse10Vm {
 
     // 舞台与 RCLICK 双轨上下文
     stage: StageState,
+    /// `INIT.SNX` 末尾 `SC_91` 时留存的主舞台基线模板（14 图层/14 遮罩/4 文本窗/系统按钮）
+    init_stage_template: Option<StageState>,
     in_rclick: bool,
     rclick_backup: Option<RClickBackup>,
+    /// 履历模态独立恢复点，彻底与 `rclick_backup` 解耦，避免切后台 AutoSave 落盘 `WaitBacklog`
+    backlog_return_suspend: Option<(VmSuspend, Option<VarRef>)>,
     right_click_enabled: bool,
 
     // 音频、履历与阅读模式
@@ -425,8 +430,10 @@ impl Lcse10Vm {
             call_stack: Vec::new(),
             value_stack: Vec::new(),
             stage: StageState::default(),
+            init_stage_template: None,
             in_rclick: false,
             rclick_backup: None,
+            backlog_return_suspend: None,
             right_click_enabled: false,
             audio_channels: Vec::new(),
             sound_packs: Vec::new(),
@@ -576,6 +583,24 @@ impl Lcse10Vm {
         // B[17] == true 表示正在从 _OKM 播放 H 回想，不应覆写主线自动存档
         let in_recollection = self.bool_var(17);
         !is_non_gameplay && !in_recollection
+    }
+
+    /// 判断当前是否处于剧情阅读态（含主线与 H 回想剧情，用于右侧栏自动/快进/履历/重播/隐框控制）
+    pub fn is_in_story_reading(&self) -> bool {
+        if self.in_rclick {
+            return false;
+        }
+        let low = self.current_script.to_ascii_lowercase();
+        !matches!(
+            low.as_str(),
+            "init" | "liquid" | "chui" | "_title" | "_loadattitle" | "_ocm" | "_okm" | "_omm"
+        )
+    }
+
+    /// 判断当前是否处于标题页之前的启动 Logo/警示页（`INIT`/`LIQUID`/`CHUI`）
+    pub fn is_pre_title(&self) -> bool {
+        let low = self.current_script.to_ascii_lowercase();
+        matches!(low.as_str(), "init" | "liquid" | "chui")
     }
 
     /// 判断当前是否处于全屏原生 UI 态（标题/设置/存读档/鉴赏/回想/音乐室/履历/弹窗）
@@ -1192,7 +1217,7 @@ impl Lcse10Vm {
         }
     }
 
-    /// 进入履历模态界面（支持移动端上滑直接呼出）
+    /// 进入履历模态界面（支持移动端上滑直接呼出；与 `rclick_backup` 物理隔离）
     pub fn enter_backlog_modal(&mut self) {
         if self.suspend == VmSuspend::WaitBacklog {
             return;
@@ -1200,20 +1225,10 @@ impl Lcse10Vm {
         self.set_auto_mode(false);
         self.set_skip_mode(false);
         self.backlog_scroll = self.backlog.len().saturating_sub(1);
-        // 用 rclick_backup 以外的轻量化方式：若处于 WaitMessage，记录原挂起态；或者走独立模态标志
-        // 这里如果是从 _SB_BackLogMode 脚本进来的，关闭履历后应回到 WaitMessage 或 Running
         if self.suspend != VmSuspend::Running {
-            // 保存非 Running 的当前挂起态以便退出履历后无损恢复
-            self.rclick_backup = self.rclick_backup.take().or_else(|| {
-                Some(RClickBackup {
-                    current_script: self.current_script.clone(),
-                    pc: self.pc,
-                    call_stack: self.call_stack.clone(),
-                    stage: self.stage.clone(),
-                    suspend: self.suspend.clone(),
-                    pending_out_ref: self.pending_out_ref,
-                })
-            });
+            self.backlog_return_suspend = Some((self.suspend.clone(), self.pending_out_ref));
+        } else {
+            self.backlog_return_suspend = None;
         }
         self.suspend = VmSuspend::WaitBacklog;
         self.events.push(VmEvent::BacklogUpdated);
@@ -1224,15 +1239,12 @@ impl Lcse10Vm {
         if self.suspend != VmSuspend::WaitBacklog {
             return;
         }
-        if !self.in_rclick {
-            if let Some(backup) = self.rclick_backup.take() {
-                self.suspend = backup.suspend;
-                self.pending_out_ref = backup.pending_out_ref;
-                self.events.push(VmEvent::BacklogUpdated);
-                return;
-            }
+        if let Some((prev_suspend, prev_out_ref)) = self.backlog_return_suspend.take() {
+            self.suspend = prev_suspend;
+            self.pending_out_ref = prev_out_ref;
+        } else {
+            self.suspend = VmSuspend::Running;
         }
-        self.suspend = VmSuspend::Running;
         self.events.push(VmEvent::BacklogUpdated);
     }
 
@@ -1272,29 +1284,68 @@ impl Lcse10Vm {
         if self.is_in_gameplay() {
             let _ = self.auto_save(None);
         }
+
+        // 保留用户在 RCLICK 中通过 SC_135 调整过的最新对话框透明度遮罩 (masks[1])
+        let latest_msg_mask = self
+            .rclick_backup
+            .as_ref()
+            .and_then(|b| b.stage.masks.get(1).cloned().flatten())
+            .or_else(|| self.stage.masks.get(1).cloned().flatten());
+
         self.in_rclick = false;
-        self.rclick_backup = None;
+        self.backlog_return_suspend = None;
+        self.skip_next_ocm_wait = false;
         self.set_auto_mode(false);
         self.set_skip_mode(false);
         self.stop_all_audio();
         self.call_stack.clear();
         self.value_stack.clear();
         self.pending_out_ref = None;
+        self.backlog.clear();
+        self.backlog_scroll = 0;
+        self.last_voice = None;
+
+        // 必须从 INIT.SNX 留存的主舞台基线（或 rclick_backup）恢复完整 14 层/4 文本窗/遮罩/系统按钮，
+        // 彻底杜绝 RCLICK 残缺 2 层舞台（含 layer 1 = bg_black）污染后续新游戏导致黑屏无字！
+        let backup = self.rclick_backup.take();
+        if let Some(tpl) = &self.init_stage_template {
+            self.stage = tpl.clone();
+        } else if let Some(b) = backup {
+            self.stage = b.stage;
+        }
+        if let Some(mask_name) = latest_msg_mask {
+            self.ensure_mask_len(2);
+            self.stage.masks[1] = Some(mask_name);
+        }
+
         self.stage.clickable_map = None;
         self.stage.save_load_menu = None;
         self.stage.msgbox_hidden = false;
-        // 清理主舞台全部图层与系统按钮确保 0 残留
-        for i in 0..self.stage.layers.len() {
-            self.stage.layers[i].visible = false;
+        // 隐藏所有图层并清空动态剧情槽位（保留 layer 0/1/3 等 INIT 常驻系统 UI 槽位与遮罩绑定）
+        for (i, slot) in self.stage.layers.iter_mut().enumerate() {
+            slot.visible = false;
+            if i >= 5 {
+                slot.image_name = None;
+            }
+        }
+        for tw in &mut self.stage.text_windows {
+            tw.current_text.clear();
         }
         for btn in &mut self.stage.sys_buttons {
             btn.visible = false;
             btn.enabled = false;
         }
+
+        // 清零周目局部脚本变量（防 B[17] 回想标志与前周目路线旗标污染新游戏）
+        self.int_vars.fill(0);
+        self.bool_vars.fill(false);
+        self.right_click_enabled = true;
+
         self.purge_background_textures();
         self.current_script = "_TITLE".to_string();
         self.pc = 0;
         self.suspend = VmSuspend::Running;
+        self.events.push(VmEvent::StageReset);
         self.persist_global_best_effort();
         Ok(())
     }
@@ -1323,6 +1374,16 @@ impl Lcse10Vm {
                 };
             }
         }
+        // 若处于履历模态（如履历期间切后台触发 AutoSave），序列化底层原始挂起态而非 WaitBacklog
+        let (eff_suspend, eff_out_ref) = if self.suspend == VmSuspend::WaitBacklog {
+            if let Some((s, out)) = &self.backlog_return_suspend {
+                (s.clone(), *out)
+            } else {
+                (VmSuspend::Running, self.pending_out_ref)
+            }
+        } else {
+            (self.suspend.clone(), self.pending_out_ref)
+        };
         VmSnapshot {
             current_script: self.current_script.clone(),
             pc: self.pc,
@@ -1336,8 +1397,8 @@ impl Lcse10Vm {
             last_voice: self.last_voice.clone(),
             transition_steps: self.transition_steps,
             right_click_enabled: self.right_click_enabled,
-            suspend: self.suspend.clone(),
-            pending_out_ref: self.pending_out_ref,
+            suspend: eff_suspend,
+            pending_out_ref: eff_out_ref,
         }
     }
 
@@ -1345,6 +1406,8 @@ impl Lcse10Vm {
     pub fn restore_snapshot(&mut self, snap: VmSnapshot) -> Result<()> {
         self.in_rclick = false;
         self.rclick_backup = None;
+        self.backlog_return_suspend = None;
+        self.skip_next_ocm_wait = false;
         self.set_auto_mode(false);
         self.set_skip_mode(false);
         self.stop_all_audio();
@@ -1361,11 +1424,22 @@ impl Lcse10Vm {
         self.last_voice = snap.last_voice;
         self.transition_steps = snap.transition_steps;
         self.right_click_enabled = snap.right_click_enabled;
-        self.suspend = snap.suspend;
+        // 兼容旧存档：若曾误落盘 WaitBacklog，安全回退 Running 防关闭履历僵死
+        self.suspend = if snap.suspend == VmSuspend::WaitBacklog {
+            VmSuspend::Running
+        } else {
+            snap.suspend
+        };
         self.pending_out_ref = snap.pending_out_ref;
 
-        // 恢复音频通道与 Pan（先归零所有 Pan，再重新下发活跃音轨与 Pan）
-        self.audio_channels = snap.audio_channels;
+        // 恢复音频通道与 Pan，同时保持当前全局设置音量（不让旧存档过期音量覆盖最新设置）
+        let mut restored_channels = snap.audio_channels;
+        for ch in &mut restored_channels {
+            if let Some(vref) = ch.volume_ref {
+                ch.volume = self.read_var_int(vref);
+            }
+        }
+        self.audio_channels = restored_channels;
         for ch in &self.audio_channels {
             self.events.push(VmEvent::AudioPanChanged {
                 channel: ch.channel,
@@ -1388,7 +1462,8 @@ impl Lcse10Vm {
             }
         }
 
-        // 触发表现层立刻重绘舞台与文本框
+        // 通知桥接层全量重同步图层并清除残留转场
+        self.events.push(VmEvent::StageReset);
         self.events.push(VmEvent::Transition(TransitionKind::Instant));
         if let Some(win0) = self.stage.text_windows.first() {
             self.events.push(VmEvent::MessageUpdated {
@@ -2350,8 +2425,21 @@ impl Lcse10Vm {
                 self.skip_all_ref = self.arg_ref(args, 0);
             }
             91 => {
-                // SC_91(): EnableSaveAndSystem（INIT 结束进标题前调用）
+                // SC_91(): EnableSaveAndSystem（INIT 结束进标题前调用，留存干净主舞台基线模板）
                 self.system_ready = true;
+                if self.init_stage_template.is_none() {
+                    let mut tpl = self.stage.clone();
+                    tpl.clickable_map = None;
+                    tpl.save_load_menu = None;
+                    tpl.msgbox_hidden = false;
+                    for slot in &mut tpl.layers {
+                        slot.visible = false;
+                    }
+                    for tw in &mut tpl.text_windows {
+                        tw.current_text.clear();
+                    }
+                    self.init_stage_template = Some(tpl);
+                }
                 self.persist_global_best_effort();
             }
             92 => {
@@ -2431,6 +2519,7 @@ impl Lcse10Vm {
                 // SC_114(): ResetTitleState（_TITLE 开头清理状态）
                 self.set_auto_mode(false);
                 self.set_skip_mode(false);
+                self.backlog_return_suspend = None;
                 self.backlog.clear();
                 self.backlog_scroll = 0;
                 self.last_voice = None;
@@ -2440,6 +2529,9 @@ impl Lcse10Vm {
                     btn.enabled = false;
                 }
                 if let Some(slot) = self.bool_vars.get_mut(15) {
+                    *slot = false;
+                }
+                if let Some(slot) = self.bool_vars.get_mut(17) {
                     *slot = false;
                 }
                 self.purge_background_textures();

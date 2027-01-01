@@ -92,6 +92,7 @@ var missing_list_label: Label = null
 var audio_players: Array[AudioStreamPlayer] = []
 var audio_channel_volumes: Array[int] = [42, 100, 100, 100, 100, 100, 100, 100, 100]
 var audio_paused_positions: Array[float] = []
+var bg_paused_channels: Array[bool] = []
 var audio_loop_tracks: Array[Dictionary] = []
 var bgv_panner: AudioEffectPanner = null
 
@@ -106,8 +107,9 @@ var typewriter_elapsed: float = 0.0
 var typewriter_total_chars: int = 0
 var last_rendered_msg_key: String = ""
 
-# 触控手势状态机（多指计数锁存防末指派生点击）
+# 触控手势状态机（多指计数锁存防末指派生点击 + HUD 按钮防穿透）
 var active_touches: Dictionary = {}
+var ui_touch_ids: Dictionary = {}
 var multi_touch_latched: bool = false
 var swipe_start_pos: Vector2 = Vector2.ZERO
 var swipe_active: bool = false
@@ -118,6 +120,9 @@ var autotest_mode: bool = false
 
 
 func _ready() -> void:
+	# 移动端强制锁定传感器横屏（支持左右 180° 自动旋转，彻底禁用竖屏）
+	if OS.has_feature("ios") or OS.has_feature("android"):
+		DisplayServer.screen_set_orientation(DisplayServer.SCREEN_SENSOR_LANDSCAPE)
 	# 根 Control 必须设为 MOUSE_FILTER_IGNORE，否则会吞掉全部鼠标/触控事件导致 _unhandled_input 失效
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -184,6 +189,7 @@ func color_background() -> void:
 func _init_audio_pool() -> void:
 	audio_players.clear()
 	audio_paused_positions.clear()
+	bg_paused_channels.clear()
 	audio_loop_tracks.clear()
 	var bgv_bus_idx := AudioServer.get_bus_index(&"BGV")
 	if bgv_bus_idx >= 0 and AudioServer.get_bus_effect_count(bgv_bus_idx) > 0:
@@ -205,6 +211,7 @@ func _init_audio_pool() -> void:
 		add_child(p)
 		audio_players.append(p)
 		audio_paused_positions.append(0.0)
+		bg_paused_channels.append(false)
 		audio_loop_tracks.append({})
 
 
@@ -244,11 +251,11 @@ func _build_stage_viewport() -> void:
 		layer_nodes[idx] = tr
 		layer_textures[idx] = null
 
-	# 主消息窗文本渲染（落在 _MainMsg 框体内部安全区，绝不擦碰上方白边）
+	# 主消息窗文本渲染（严格落在 _MainMsg 顶边白线 y=435 下方安全区，5 行长台词零裁切且绝不擦碰白边）
 	msg_label = RichTextLabel.new()
 	msg_label.name = "MainDialogueLabel"
 	msg_label.position = Vector2(54, 440)
-	msg_label.size = Vector2(688, 146)
+	msg_label.size = Vector2(688, 152)
 	msg_label.bbcode_enabled = false
 	msg_label.scroll_active = false
 	msg_label.fit_content = false
@@ -257,8 +264,8 @@ func _build_stage_viewport() -> void:
 	msg_label.add_theme_color_override(&"font_shadow_color", Color(0, 0, 0, 0.9))
 	msg_label.add_theme_constant_override(&"shadow_offset_x", 2)
 	msg_label.add_theme_constant_override(&"shadow_offset_y", 2)
-	msg_label.add_theme_constant_override(&"line_separation", 6)
-	msg_label.add_theme_font_size_override(&"normal_font_size", 26)
+	msg_label.add_theme_constant_override(&"line_separation", 4)
+	msg_label.add_theme_font_size_override(&"normal_font_size", 24)
 	stage_root.add_child(msg_label)
 
 	# 零动态节点直绘层（ClickableMap 77 热区与 5 枚原生 HUD 按钮）
@@ -1079,11 +1086,16 @@ func _style_button(btn: Button, bg: Color) -> void:
 	h.bg_color = bg.lightened(0.15)
 	var p := n.duplicate() as StyleBoxFlat
 	p.bg_color = bg.darkened(0.12)
+	var d := n.duplicate() as StyleBoxFlat
+	d.bg_color = Color(0.08, 0.10, 0.14, 0.55)
+	d.border_color = Color(0.32, 0.38, 0.48, 0.30)
 	btn.add_theme_stylebox_override(&"normal", n)
 	btn.add_theme_stylebox_override(&"hover", h)
 	btn.add_theme_stylebox_override(&"pressed", p)
+	btn.add_theme_stylebox_override(&"disabled", d)
 	btn.add_theme_font_size_override(&"font_size", 20)
 	btn.add_theme_color_override(&"font_color", Color.WHITE)
+	btn.add_theme_color_override(&"font_disabled_color", Color(0.50, 0.55, 0.64, 0.72))
 
 
 # ==================== BYOA 外置资产探测与字体动态加载 ====================
@@ -1258,7 +1270,8 @@ func _layout_viewport() -> void:
 		var rw := right_sidebar.get_combined_minimum_size()
 		right_sidebar.position = Vector2(vp.x - rw.x - margin_x, (vp.y - rw.y) * 0.5)
 	if sidebar_toggle_btn != null:
-		sidebar_toggle_btn.position = Vector2(vp.x - sidebar_toggle_btn.size.x - 10.0, 10.0)
+		var tb_w := maxf(sidebar_toggle_btn.size.x, sidebar_toggle_btn.get_combined_minimum_size().x)
+		sidebar_toggle_btn.position = Vector2(vp.x - tb_w - 10.0, 10.0)
 	if cg_counter_panel != null:
 		var cw := cg_counter_panel.get_combined_minimum_size()
 		cg_counter_panel.position = Vector2(
@@ -1307,16 +1320,28 @@ func _apply_json(json_str: String) -> Dictionary:
 		if not captured.is_empty():
 			cached_gameplay_thumb_png = captured
 
-	# 转场前抓取旧帧（仅在收到 Crossfade / RuleMask 且非瞬刷时）
+	# 检测是否发生全量舞台重置（返回标题/读档）与是否需要转场
+	var has_stage_reset := false
 	var pending_trans: Dictionary = {}
 	var events: Array = snap.get("events", [])
 	for ev in events:
-		if ev is Dictionary and str(ev.get("kind", "")) == "Transition":
-			var mode_s := str(ev.get("mode", "instant"))
-			if mode_s == "crossfade" or mode_s == "rule_mask":
-				pending_trans = ev
+		if ev is Dictionary:
+			var ekind := str(ev.get("kind", ""))
+			if ekind == "StageReset":
+				has_stage_reset = true
+			elif ekind == "Transition":
+				var mode_s := str(ev.get("mode", "instant"))
+				if mode_s == "crossfade" or mode_s == "rule_mask":
+					pending_trans = ev
 
-	if not pending_trans.is_empty() and bool(snap.get("effects_enabled", true)) and not autotest_mode:
+	if has_stage_reset:
+		transition_active = false
+		transition_rect.visible = false
+		last_rendered_msg_key = ""
+
+	# 快进模式下跳过同步 GPU 回读与转场动画（消除 A11 50ms 级联卡顿）
+	var allow_transition := (not pending_trans.is_empty()) and (not has_stage_reset) and bool(snap.get("effects_enabled", true)) and (not bool(snap.get("skip_mode", false))) and (not autotest_mode)
+	if allow_transition:
 		_capture_prev_frame_for_transition()
 
 	last_snapshot = snap
@@ -1328,7 +1353,7 @@ func _apply_json(json_str: String) -> Dictionary:
 	_sync_sidebar_visibility(snap)
 	_layout_viewport()
 
-	if not pending_trans.is_empty() and bool(snap.get("effects_enabled", true)) and not autotest_mode:
+	if allow_transition:
 		_start_transition(pending_trans)
 
 	# 刷新等待计时器
@@ -1390,12 +1415,10 @@ func _sync_events(events: Array) -> void:
 		match kind:
 			"WindowTitle":
 				DisplayServer.window_set_title(str(ev.get("title", "機動娼艦ヴィクトワール")))
-			"LayerCleared":
-				var li := int(ev.get("layer", -1))
-				if li >= 0 and li < LAYER_COUNT:
-					layer_nodes[li].texture = null
-					layer_nodes[li].visible = false
-					layer_textures[li] = null
+			"LayerCleared", "StageReset":
+				# 图层卸载与全量重同步已在 _sync_layers(snap) 中按最终快照的 cleared/texture_dirty 原子完成，
+				# 严禁此处再次置空，避免同帧先 SC_106 卸载再 SC_18 加载新图时被反杀成黑屏！
+				pass
 			"AudioPlay":
 				_play_audio(
 					int(ev.get("channel", 0)),
@@ -1536,17 +1559,25 @@ func _sync_overlays(snap: Dictionary) -> void:
 		backlog_overlay.visible = false
 
 
+func _is_any_modal_open() -> bool:
+	return settings_overlay.visible or saveload_overlay.visible or backlog_overlay.visible or choice_overlay.visible or confirm_overlay.visible or missing_overlay.visible
+
+
 func _sync_sidebar_visibility(snap: Dictionary) -> void:
-	var modal_open := settings_overlay.visible or saveload_overlay.visible or backlog_overlay.visible
+	var modal_open := _is_any_modal_open()
+	if modal_open:
+		_reset_touch_gestures()
 	var show_bars := assets_mounted and (not sidebar_collapsed) and (not modal_open)
 	left_sidebar.visible = show_bars
 	right_sidebar.visible = show_bars
 	sidebar_toggle_btn.visible = assets_mounted and (not modal_open)
 
 	var in_game := bool(snap.get("in_gameplay", false))
+	var in_reading := bool(snap.get("in_reading", in_game))
+	var is_pre_title := bool(snap.get("is_pre_title", false))
 	var in_rclick := bool(snap.get("in_rclick", false))
 	var is_ui := bool(snap.get("is_fullscreen_ui", false))
-	var in_adv := in_game and (not in_rclick) and (not is_ui)
+	var in_adv := in_reading and (not in_rclick) and (not is_ui)
 	var rclick_ok := bool(snap.get("right_click_enabled", false))
 	var is_auto := bool(snap.get("auto_mode", false))
 	var is_skip := bool(snap.get("skip_mode", false))
@@ -1555,8 +1586,14 @@ func _sync_sidebar_visibility(snap: Dictionary) -> void:
 		sidebar_buttons["menu"].disabled = (not rclick_ok) and (not in_rclick)
 	if sidebar_buttons.has("save"):
 		sidebar_buttons["save"].disabled = not in_game
+	if sidebar_buttons.has("load"):
+		sidebar_buttons["load"].disabled = is_pre_title
 	if sidebar_buttons.has("qsave"):
 		sidebar_buttons["qsave"].disabled = not in_game
+	if sidebar_buttons.has("qload"):
+		sidebar_buttons["qload"].disabled = is_pre_title
+	if sidebar_buttons.has("unlock"):
+		sidebar_buttons["unlock"].disabled = is_pre_title
 	if sidebar_buttons.has("auto"):
 		sidebar_buttons["auto"].disabled = not in_adv
 		sidebar_buttons["auto"].text = "自动[开]" if is_auto else "自  动"
@@ -1569,6 +1606,8 @@ func _sync_sidebar_visibility(snap: Dictionary) -> void:
 		sidebar_buttons["voice"].disabled = not in_adv
 	if sidebar_buttons.has("hide"):
 		sidebar_buttons["hide"].disabled = not in_adv
+	if sidebar_buttons.has("reset"):
+		sidebar_buttons["reset"].disabled = is_pre_title
 
 
 # ==================== 转场 Shader（Crossfade / 5 规则图） ====================
@@ -1671,9 +1710,17 @@ func _stop_audio(channel: int) -> void:
 	player.stop()
 	player.stream_paused = false
 	player.stream = null
-	# 停播 BGV 时归零复位 Pan
+	if ch_in_range(channel):
+		bg_paused_channels[channel] = false
+	# 仅在 3 路 BGV (ch 5/6/7) 全部停播时归零复位 Pan，避免停一路拉偏另一路
 	if (channel == 5 or channel == 6 or channel == 7) and bgv_panner != null:
-		bgv_panner.pan = 0.0
+		var any_bgv_active := audio_players[5].playing or audio_players[6].playing or audio_players[7].playing
+		if not any_bgv_active:
+			bgv_panner.pan = 0.0
+
+
+func ch_in_range(ch: int) -> bool:
+	return ch >= 0 and ch < bg_paused_channels.size()
 
 
 func _stop_all_audio() -> void:
@@ -1685,18 +1732,19 @@ func _apply_audio_volume(channel: int, volume: int, db: float) -> void:
 	if channel < 0 or channel >= AUDIO_CHANNEL_COUNT:
 		return
 	audio_channel_volumes[channel] = volume
-	var bus_name := &"SE"
-	if channel == 0:
-		bus_name = &"BGM"
-	elif channel == 3:
-		bus_name = &"Voice"
-	elif channel == 5 or channel == 6 or channel == 7:
-		bus_name = &"BGV"
-	var bus_idx := AudioServer.get_bus_index(bus_name)
-	if bus_idx >= 0:
-		AudioServer.set_bus_mute(bus_idx, volume <= 0)
-		AudioServer.set_bus_volume_db(bus_idx, db)
 	var player: AudioStreamPlayer = audio_players[channel]
+	# 单声道直接设 player.volume_db 避免 SE/BGV 多通道互相覆写整条 Bus；独占 Bus (BGM/Voice) 同步 Bus 状态
+	player.volume_db = -80.0 if volume <= 0 else db
+	if channel == 0:
+		var bgm_bus := AudioServer.get_bus_index(&"BGM")
+		if bgm_bus >= 0:
+			AudioServer.set_bus_mute(bgm_bus, volume <= 0)
+			AudioServer.set_bus_volume_db(bgm_bus, 0.0)
+	elif channel == 3:
+		var voice_bus := AudioServer.get_bus_index(&"Voice")
+		if voice_bus >= 0:
+			AudioServer.set_bus_mute(voice_bus, volume <= 0)
+			AudioServer.set_bus_volume_db(voice_bus, 0.0)
 	var track: Dictionary = audio_loop_tracks[channel]
 	var is_loop_track: bool = bool(track.get("is_loop", false))
 	if volume <= 0:
@@ -1735,6 +1783,10 @@ func _process(delta: float) -> void:
 			transition_rect.visible = false
 
 	if not assets_mounted or engine == null or autotest_mode:
+		return
+
+	# 任意模态覆盖层（含直开存读档/本地确认框/履历/选项/设置）打开期间，自动冻结舞台演出与 Auto/Skip 时钟
+	if _is_any_modal_open():
 		return
 
 	# 打字机逐字显示
@@ -2160,7 +2212,40 @@ func capture_stage_thumbnail_png() -> PackedByteArray:
 
 # ==================== 双轨触控手势与键鼠输入（防误触、防穿透、防高亮粘连） ====================
 
+func _reset_touch_gestures() -> void:
+	active_touches.clear()
+	ui_touch_ids.clear()
+	multi_touch_latched = false
+	swipe_active = false
+	swipe_consumed = false
+
+
+func _is_point_on_hud_ui(screen_pos: Vector2) -> bool:
+	if left_sidebar != null and left_sidebar.visible and left_sidebar.get_global_rect().has_point(screen_pos):
+		return true
+	if right_sidebar != null and right_sidebar.visible and right_sidebar.get_global_rect().has_point(screen_pos):
+		return true
+	if sidebar_toggle_btn != null and sidebar_toggle_btn.visible and sidebar_toggle_btn.get_global_rect().has_point(screen_pos):
+		return true
+	return false
+
+
 func _input(event: InputEvent) -> void:
+	# 优先在 _input 层追踪任意手指抬起清理，杜绝覆层弹出截断释放事件导致的幽灵手指锁死！
+	if event is InputEventScreenTouch:
+		var te := event as InputEventScreenTouch
+		if not te.pressed:
+			if ui_touch_ids.has(te.index):
+				# 标记仍在 ui_touch_ids 中留给 _unhandled_input 识别后移除，或若覆层已打开直接清空
+				if _is_any_modal_open():
+					ui_touch_ids.erase(te.index)
+			elif _is_any_modal_open():
+				active_touches.erase(te.index)
+				if active_touches.is_empty():
+					multi_touch_latched = false
+					swipe_active = false
+					swipe_consumed = false
+
 	# 模态覆盖层（简体中文设置页 / 存读档 / 履历）打开时支持 PC 右键与 ESC 快捷返回
 	if not assets_mounted or engine == null or confirm_overlay.visible or missing_overlay.visible:
 		return
@@ -2189,13 +2274,20 @@ func _input(event: InputEvent) -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if not assets_mounted or engine == null:
 		return
-	if settings_overlay.visible or choice_overlay.visible or saveload_overlay.visible or confirm_overlay.visible or missing_overlay.visible:
+	# 包含 backlog_overlay，彻底杜绝履历内上滑滚动误关履历
+	if _is_any_modal_open():
 		return
 
-	# 1. 多指触控处理（带计数锁存，严禁末指抬起派生鼠标点击！）
+	# 1. 多指触控处理（严格隔离侧栏 HUD 触点 + 多指计数锁存，杜绝按钮同帧穿透反杀与末指派生点击！）
 	if event is InputEventScreenTouch:
 		var te := event as InputEventScreenTouch
+		if te.device == InputEvent.DEVICE_ID_EMULATION:
+			return
 		if te.pressed:
+			# Godot 4 Button 仅消费合成 MouseButton 而不消费原始 ScreenTouch，必须在此显式屏蔽侧栏落点！
+			if _is_point_on_hud_ui(te.position):
+				ui_touch_ids[te.index] = true
+				return
 			active_touches[te.index] = te.position
 			if active_touches.size() >= 2:
 				multi_touch_latched = true
@@ -2207,6 +2299,11 @@ func _unhandled_input(event: InputEvent) -> void:
 				swipe_start_pos = te.position
 				swipe_consumed = false
 		else:
+			if ui_touch_ids.has(te.index):
+				ui_touch_ids.erase(te.index)
+				return
+			if not active_touches.has(te.index):
+				return
 			active_touches.erase(te.index)
 			stage_overlay.reset_hover()
 			if multi_touch_latched:
@@ -2219,16 +2316,23 @@ func _unhandled_input(event: InputEvent) -> void:
 				swipe_consumed = false
 				return
 			swipe_active = false
+			if _is_point_on_hud_ui(te.position):
+				return
 			_handle_primary_tap(te.position)
 		return
 
 	if event is InputEventScreenDrag:
 		var de := event as InputEventScreenDrag
+		if de.device == InputEvent.DEVICE_ID_EMULATION:
+			return
+		if ui_touch_ids.has(de.index) or not active_touches.has(de.index):
+			return
 		active_touches[de.index] = de.position
 		if not multi_touch_latched and swipe_active and not swipe_consumed:
 			var dy := swipe_start_pos.y - de.position.y
 			var dx := absf(de.position.x - swipe_start_pos.x)
-			if dy > 90.0 and dy > dx * 1.5:
+			var can_backlog := bool(last_snapshot.get("in_reading", false)) and not bool(last_snapshot.get("is_fullscreen_ui", true))
+			if can_backlog and dy > 90.0 and dy > dx * 1.5:
 				swipe_consumed = true
 				_on_open_backlog()
 		return
@@ -2365,11 +2469,15 @@ func _notification(what: int) -> void:
 
 
 func _on_app_paused() -> void:
+	_reset_touch_gestures()
 	for ch in range(AUDIO_CHANNEL_COUNT):
 		var p := audio_players[ch]
-		if p.playing:
+		if p.playing and not p.stream_paused:
 			audio_paused_positions[ch] = p.get_playback_position()
 			p.stream_paused = true
+			bg_paused_channels[ch] = true
+		else:
+			bg_paused_channels[ch] = false
 	if assets_mounted and engine != null:
 		engine.on_app_paused(capture_stage_thumbnail_png())
 
@@ -2377,7 +2485,23 @@ func _on_app_paused() -> void:
 func _on_app_resumed() -> void:
 	for ch in range(AUDIO_CHANNEL_COUNT):
 		var p := audio_players[ch]
-		if p.stream_paused:
-			p.stream_paused = false
+		if bg_paused_channels[ch]:
+			bg_paused_channels[ch] = false
+			if p.stream_paused and audio_channel_volumes[ch] > 0:
+				p.stream_paused = false
 	if assets_mounted and engine != null:
 		_apply_json(engine.get_snapshot_json(true))
+
+
+func _exit_tree() -> void:
+	_stop_all_audio()
+	rule_mask_cache.clear()
+	transition_prev_tex = null
+	for i in range(layer_nodes.size()):
+		if layer_nodes[i] != null:
+			layer_nodes[i].texture = null
+	for i in range(layer_textures.size()):
+		layer_textures[i] = null
+	if stage_overlay != null:
+		stage_overlay.chip_texture = null
+		stage_overlay.sys_btn_texture = null

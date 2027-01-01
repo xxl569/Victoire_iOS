@@ -2,8 +2,8 @@ extends Node
 
 ## 《機動娼艦ヴィクトワール》实窗口全量自动化回归套件（第二防线：失败立刻 quit(1)，兜底硬超时 quit(124)）
 
-const SHOT_DIR: String = "U:/anti/yz/scratchpad/261221/shots"
-const HARD_TIMEOUT_SEC: float = 65.0
+const SHOT_DIR: String = "U:/anti/yz/scratchpad/270101/shots"
+const HARD_TIMEOUT_SEC: float = 75.0
 
 var elapsed: float = 0.0
 var finished: bool = false
@@ -59,6 +59,64 @@ func _push_mouse_move(screen_pos: Vector2) -> void:
 	ev.global_position = screen_pos
 	ev.device = 0
 	get_viewport().push_input(ev)
+
+
+func _push_ios_touch_tap(screen_pos: Vector2, touch_idx: int = 0) -> void:
+	# 精确模拟 iOS 真机触屏 + emulate_mouse_from_touch=true 的双事件并发顺序：
+	# 按下：ScreenTouch(down) + MouseButton(down, EMULATION)
+	# 抬起：MouseButton(up, EMULATION) 先触发 Button.pressed -> 紧随 ScreenTouch(up) 穿透至 _unhandled_input
+	var t_down := InputEventScreenTouch.new()
+	t_down.index = touch_idx
+	t_down.pressed = true
+	t_down.position = screen_pos
+	t_down.device = 0
+	get_viewport().push_input(t_down)
+
+	var m_down := InputEventMouseButton.new()
+	m_down.button_index = MOUSE_BUTTON_LEFT
+	m_down.pressed = true
+	m_down.position = screen_pos
+	m_down.global_position = screen_pos
+	m_down.device = InputEvent.DEVICE_ID_EMULATION
+	get_viewport().push_input(m_down)
+
+	var m_up := InputEventMouseButton.new()
+	m_up.button_index = MOUSE_BUTTON_LEFT
+	m_up.pressed = false
+	m_up.position = screen_pos
+	m_up.global_position = screen_pos
+	m_up.device = InputEvent.DEVICE_ID_EMULATION
+	get_viewport().push_input(m_up)
+
+	var t_up := InputEventScreenTouch.new()
+	t_up.index = touch_idx
+	t_up.pressed = false
+	t_up.position = screen_pos
+	t_up.device = 0
+	get_viewport().push_input(t_up)
+
+
+func _push_ios_touch_swipe_up(start_pos: Vector2, dy: float = 150.0, touch_idx: int = 0) -> void:
+	var t_down := InputEventScreenTouch.new()
+	t_down.index = touch_idx
+	t_down.pressed = true
+	t_down.position = start_pos
+	t_down.device = 0
+	get_viewport().push_input(t_down)
+
+	var drag := InputEventScreenDrag.new()
+	drag.index = touch_idx
+	drag.position = start_pos - Vector2(0, dy)
+	drag.relative = Vector2(0, -dy)
+	drag.device = 0
+	get_viewport().push_input(drag)
+
+	var t_up := InputEventScreenTouch.new()
+	t_up.index = touch_idx
+	t_up.pressed = false
+	t_up.position = start_pos - Vector2(0, dy)
+	t_up.device = 0
+	get_viewport().push_input(t_up)
 
 
 func _wait_frames(n: int = 3) -> void:
@@ -330,6 +388,119 @@ func _run_all() -> void:
 	if not _check(title_reset_items.size() == 3, "重置鉴赏后标题应恢复 3 项，实际=%d" % title_reset_items.size()):
 		return
 	print("[AUTOTEST_PASS] 7. 全解锁 6 键标题 / CG 差分连点 / H 回想 / 音乐室 / 一键重置")
+
+	# ---------- 6. 真机 Bug 专项回归：RCLICK 返回标题再进游戏防黑屏 + iOS 触屏侧栏快进/自动/隐框防穿透 + 履历上滑防误关 ----------
+	# 先进入新游戏至首句对白
+	main._apply_json(engine.click_map_item(0))
+	for _s in range(40):
+		if str(main.last_snapshot.get("suspend_kind", "")) == "wait_message":
+			break
+		main._apply_json(engine.advance_click())
+	if not _check(str(main.last_snapshot.get("suspend_kind", "")) == "wait_message", "专项回归：首次进序章未抵达对白"):
+		return
+	# 切回 4:3 默认布局确保侧栏停靠在左右黑边
+	await _wait_frames(2)
+
+	# 通过真实 iOS 触屏点击左侧「系统设置」按钮打开 RCLICK -> 切 4:3、开「全部快进」(热区70) -> 点「返回标题」(热区75) -> 确认返回！
+	var menu_btn: Button = main.sidebar_buttons["menu"]
+	var menu_pos := menu_btn.get_global_rect().get_center()
+	_push_ios_touch_tap(menu_pos)
+	await _wait_frames(3)
+	if not _check(bool(main.last_snapshot.get("in_rclick", false)) and main.settings_overlay.visible, "iOS 触屏点击侧栏「系统设置」未能打开设置页"):
+		return
+	if not _check(main.active_touches.is_empty() and main.ui_touch_ids.is_empty(), "打开设置页后存在幽灵手指残留"):
+		return
+	main._click_rclick_hotspot(37) # 4:3 居中
+	main._click_rclick_hotspot(70) # 开启全部快进 COM[4] = 1
+	main._click_rclick_hotspot(75) # 返回标题 -> 弹 SC_77 确认框
+	if str(main.last_snapshot.get("suspend_kind", "")) == "wait_confirm":
+		main._on_confirm_clicked(true)
+	var title_guard := 0
+	while str(main.last_snapshot.get("script_name", "")).to_lower() != "_title" or str(main.last_snapshot.get("suspend_kind", "")) != "wait_clickable_map":
+		title_guard += 1
+		if not _check(title_guard < 15, "从 RCLICK 返回标题未能抵达 _TITLE 热区态"):
+			return
+		main._apply_json(engine.advance_click())
+
+	# 第二次从标题点击「开始新游戏」进序章 -> 强断言绝不出现黑屏无字！
+	main._apply_json(engine.click_map_item(0))
+	for _s2 in range(40):
+		if str(main.last_snapshot.get("suspend_kind", "")) == "wait_message":
+			break
+		main._apply_json(engine.advance_click())
+	await _wait_frames(4)
+	if not _check(str(main.last_snapshot.get("suspend_kind", "")) == "wait_message", "返回标题再进游戏未能抵达对白"):
+		return
+	if not _check(main.msg_label.visible and not main.msg_label.text.is_empty(), "返回标题再进游戏后对白框隐藏或文字为空（疑似 text_windows 丢失）"):
+		return
+	if not _check(main.layer_nodes[1].visible and main.layer_nodes[1].texture != null, "返回标题再进游戏后 layer 1 (_MainMsg) 丢失"):
+		return
+	# 像素级校验舞台画面绝非全黑
+	var stage_img: Image = main.stage_viewport.get_texture().get_image()
+	var non_black_px := 0
+	for sy in range(0, 600, 12):
+		for sx in range(0, 800, 16):
+			var c: Color = stage_img.get_pixel(sx, sy)
+			if c.r > 0.05 or c.g > 0.05 or c.b > 0.05:
+				non_black_px += 1
+	if not _check(non_black_px >= 100, "返回标题再进游戏舞台像素几乎全黑（non_black_px=%d），疑似 bg_black 覆盖残留！" % non_black_px):
+		return
+	await _save_shot("08_reenter_from_title_ok.png")
+
+	# 真实 iOS 触屏点击右侧栏「快进」「自动」「隐藏框」：严禁同帧被 ScreenTouch 穿透反杀！
+	var skip_pos: Vector2 = main.sidebar_buttons["skip"].get_global_rect().get_center()
+	_push_ios_touch_tap(skip_pos)
+	await _wait_frames(2)
+	if not _check(bool(main.last_snapshot.get("skip_mode", false)), "iOS 触屏点击右侧栏「快进」被同帧穿透反杀（skip_mode 应为 true）"):
+		return
+	# 验证全部快进生效可推进未读句，再点舞台中央停止快进
+	var pc_before_skip := int(main.last_snapshot.get("pc", 0))
+	main._apply_json(engine.advance_automated())
+	if not _check(bool(main.last_snapshot.get("skip_mode", false)) and int(main.last_snapshot.get("pc", 0)) != pc_before_skip, "全部快进未能推进未读句或意外熄灭"):
+		return
+	_push_ios_touch_tap(main.stage_to_screen(Vector2(400, 300)))
+	await _wait_frames(2)
+	if not _check(not bool(main.last_snapshot.get("skip_mode", false)), "单击舞台应立即停止快进"):
+		return
+
+	var auto_pos: Vector2 = main.sidebar_buttons["auto"].get_global_rect().get_center()
+	_push_ios_touch_tap(auto_pos)
+	await _wait_frames(2)
+	if not _check(bool(main.last_snapshot.get("auto_mode", false)), "iOS 触屏点击右侧栏「自动」被同帧穿透反杀"):
+		return
+	_push_ios_touch_tap(auto_pos)
+	await _wait_frames(2)
+	if not _check(not bool(main.last_snapshot.get("auto_mode", false)), "再次点击右侧栏「自动」应关闭"):
+		return
+
+	var hide_pos: Vector2 = main.sidebar_buttons["hide"].get_global_rect().get_center()
+	_push_ios_touch_tap(hide_pos)
+	await _wait_frames(2)
+	if not _check(bool(main.last_snapshot.get("msgbox_hidden", false)), "iOS 触屏点击右侧栏「隐藏框」被同帧穿透反杀"):
+		return
+	_push_ios_touch_tap(main.stage_to_screen(Vector2(400, 300)))
+	await _wait_frames(2)
+	if not _check(not bool(main.last_snapshot.get("msgbox_hidden", false)), "隐框态单击屏幕应恢复对话框"):
+		return
+
+	# 履历打开 + 履历内上滑 150px 防误关 + 履历期间切后台 AutoSave 读档不卡死
+	var log_pos: Vector2 = main.sidebar_buttons["log"].get_global_rect().get_center()
+	_push_ios_touch_tap(log_pos)
+	await _wait_frames(3)
+	if not _check(main.backlog_overlay.visible, "iOS 触屏点击「履历」未能打开履历覆层"):
+		return
+	_push_ios_touch_swipe_up(Vector2(640, 500), 180.0)
+	await _wait_frames(3)
+	if not _check(main.backlog_overlay.visible, "履历界面内单指上滑滚动被误判为关闭履历！"):
+		return
+	main._apply_json(engine.auto_save(thumb_png))
+	main._apply_json(engine.close_backlog())
+	main._apply_json(engine.load_auto_save())
+	if not _check(str(main.last_snapshot.get("suspend_kind", "")) == "wait_message" and not main.backlog_overlay.visible, "履历期间自动保活读档后未恢复底层 WaitMessage"):
+		return
+	if not _check(main.active_touches.is_empty() and main.ui_touch_ids.is_empty(), "触控回归结束后残留幽灵手指"):
+		return
+	print("[AUTOTEST_PASS] 8. 回标题再进防黑屏 + iOS 触屏侧栏防穿透反杀 + 履历上滑防误关与切后台读档闭环")
 
 	# 内存与 RID 水位检查
 	await _wait_frames(3)
